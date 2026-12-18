@@ -1,6 +1,6 @@
 # Inherit from the upsteam farmOS 3.x image.
 # Upgrade here for new farmos version
-FROM farmos/farmos:4.1.0
+FROM farmos/farmos:4.1.1
 
 # Switch to root for package installation and filesystem ops.
 USER root
