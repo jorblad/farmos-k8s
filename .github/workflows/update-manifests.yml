@@ -1,0 +1,54 @@
+name: "2. Update k8s manifests"
+
+# Points k8s/*.yaml (deployment, init container, cronjob, ...) at
+# jorblad/farmos-k8s:<version> and commits that to main.
+#
+# Called automatically as the last step of "1. Release".
+# Run it manually (Actions -> Run workflow) if only this step failed, or to
+# roll the manifests to / back to any already-published version.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Image tag already on Docker Hub (e.g. v4.1.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-manifests
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - name: Update image tags and commit
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] \
+            || { echo "Invalid version '$VERSION'" >&2; exit 1; }
+          sed -i -E "s|(image:[[:space:]]*jorblad/farmos-k8s:)[A-Za-z0-9_.-]+|\1${VERSION}|" k8s/*.yaml
+          git diff --stat
+          if git diff --quiet; then
+            echo "Manifests already at $VERSION."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Deploy farmos-k8s image ${VERSION}"
+          git pull --rebase origin main
+          git push origin HEAD:main

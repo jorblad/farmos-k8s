@@ -1,0 +1,146 @@
+name: "1. Release (build, publish, deploy)"
+
+# WHAT THIS DOES
+# --------------
+# Runs automatically when Dockerfile or project/** changes on main (this
+# includes Renovate bumping the `FROM farmos/farmos:X.Y.Z` line), or manually.
+#
+#   prepare  -> work out the version from the Dockerfile FROM tag
+#   build    -> build and push jorblad/farmos-k8s:<version> and :latest
+#   release  -> create the git tag + GitHub Release
+#   deploy   -> call update-manifests.yml, which commits the new image tag
+#               into k8s/*.yaml (deployment, init container, cronjob)
+#
+# VERSION
+# -------
+# FROM farmos/farmos:4.1.1  ->  v4.1.1
+# If v4.1.1 already exists (e.g. composer.json changed, same farmOS version)
+# the next free revision is used: v4.1.1.1, v4.1.1.2, ...
+#
+# IF IT FAILS
+# -----------
+# * Open the run and click "Re-run failed jobs": earlier jobs are not repeated
+#   and the version is kept. This is usually all you need.
+# * Or start it manually: Actions -> this workflow -> Run workflow.
+#     - leave `version` empty to derive it again, or give e.g. v4.1.1
+#     - `skip_build`: the image is already on Docker Hub, only do release+deploy
+# * Only the manifest update failed? Run "2. Update k8s manifests" instead.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - project/**
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release (vX.Y.Z or vX.Y.Z.N). Empty = derive from Dockerfile."
+        required: false
+        type: string
+      skip_build:
+        description: "Image already pushed to Docker Hub: skip the build, only tag/release/deploy"
+        required: false
+        type: boolean
+        default: false
+
+# Never run two releases at once (they would compute the same version).
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  IMAGE: jorblad/farmos-k8s
+
+jobs:
+  prepare:
+    name: Determine version
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          git fetch --tags origin
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
+            [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] \
+              || { echo "Invalid version '$VERSION'" >&2; exit 1; }
+          else
+            BASE=$(sed -nE 's/^FROM[[:space:]]+farmos\/farmos:([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' Dockerfile | head -n1)
+            [ -n "$BASE" ] || { echo "Could not read farmos/farmos tag from Dockerfile FROM line" >&2; exit 1; }
+            VERSION="v${BASE}"
+            N=0
+            while git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; do
+              N=$((N + 1))
+              VERSION="v${BASE}.${N}"
+            done
+          fi
+          echo "Version: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "### Version: \`$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build and push image
+    needs: prepare
+    if: ${{ !inputs.skip_build }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ needs.prepare.outputs.version }}
+
+  release:
+    name: Create git tag and GitHub Release
+    needs: [prepare, build]
+    # Run even when build was skipped on purpose, but not if it failed.
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag and release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists, nothing to do."
+          else
+            # Creates the tag on this commit if it does not exist yet.
+            gh release create "$VERSION" \
+              --target "$GITHUB_SHA" \
+              --title "$VERSION" \
+              --notes "Docker image: \`${IMAGE}:${VERSION}\`" \
+              --latest
+          fi
+
+  deploy:
+    name: Update k8s manifests
+    needs: [prepare, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    uses: ./.github/workflows/update-manifests.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+    permissions:
+      contents: write

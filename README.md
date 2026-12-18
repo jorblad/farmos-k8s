@@ -1,4 +1,4 @@
-[![Build and Push Docker Image](https://github.com/jorblad/farmos-k8s/actions/workflows/docker-image.yml/badge.svg)](https://github.com/jorblad/farmos-k8s/actions/workflows/docker-image.yml)
+[![Build and Push Docker Image](https://github.com/jorblad/farmos-k8s/actions/workflows/release.yml/badge.svg)](https://github.com/jorblad/farmos-k8s/actions/workflows/release.yml)
 
 # farmos-k8s
 
@@ -24,16 +24,27 @@ To build the Docker image, run the following command:
 docker build -t farmos-k8s .
 ```
 
-## Releasing (manual)
+## Releases and deployment
 
-To manually release and trigger build/push from GitHub Actions:
+| Workflow | Runs | Purpose |
+|---|---|---|
+| **Build check (PRs)** | on PRs touching `Dockerfile` / `project/**` | Test build, nothing pushed |
+| **1. Release** | automatically on push to `main` touching `Dockerfile` / `project/**`; or manually | Build + push image, create tag/Release, then update k8s manifests |
+| **2. Update k8s manifests** | called by Release; or manually | Set the image tag in `k8s/*.yaml` and commit to `main` |
 
-1. Open **Actions** → **Auto-release on PR label**.
-2. Click **Run workflow**.
-3. Set `version` to an explicit semver tag (for example `v1.2.3`). If that tag already exists, the workflow will create the next available 4-part tag (for example `v1.2.3.1`).
+The version comes from the Dockerfile `FROM farmos/farmos:X.Y.Z` line, giving
+`vX.Y.Z`. If that tag exists already (for example only `composer.json` changed)
+the next revision is used: `vX.Y.Z.1`, `vX.Y.Z.2`, ...
 
-This creates a Git tag + GitHub Release and then dispatches the Docker image
-workflow to build and push both `latest` and the provided version tag.
+**If something fails**
+
+- Open the failed run and click **Re-run failed jobs**. Finished steps are not repeated.
+- Whole release again: Actions -> *1. Release* -> Run workflow (optionally give `version`).
+- Image already pushed, only tag/release/manifests missing: run *1. Release* with `skip_build`.
+- Only the manifest commit failed: run *2. Update k8s manifests* with the version.
+
+The manifests are committed, not applied: roll out with `kubectl apply -f k8s/`
+(or let your GitOps tool pick up the commit).
 
 ## Running the Docker Container
 ```sh
